@@ -30,6 +30,20 @@ FORMAT 2 — 6 columns (DATE / VALUE DATE / DESCRIPTION / DEBIT / CREDIT / BALAN
                                        for negatives is preserved, not
                                        converted to a signed float)
 
+FORMAT 3 — 6 columns, same as Format 2 but laid out differently: the
+           statement is fixed-width text that wraps, so the header and
+           every BALANCE figure sit on their own line.
+    Header:  "   DATE   VALUE DATE   DESCRIPTION   DEBIT   CREDIT" followed by
+             a separate "BALANCE" line
+    Ends at: a line starting with "Totals"
+    Each transaction is: a line with DATE, VALUE DATE, DESCRIPTION and ONE
+    amount; then a line holding only the BALANCE; then any number of
+    indented description-continuation lines.
+    Debit vs. Credit is decided by where the amount's RIGHT edge falls
+    (both columns are right-aligned).
+    Output: same columns/types as Format 2 (dates and amounts kept as text,
+            trailing "-" preserved).
+
 Uses pdfminer.six for text extraction (rather than pdfplumber, used by
 the other parsers), since both formats' debit/credit column splits rely
 on character x-position data calibrated against pdfminer's layout output.
@@ -59,6 +73,13 @@ class BSPParser(BaseParser):
     FORMAT2_START_RE = re.compile(
         r"DATE\s+VALUE\s+DATE\s+DESCRIPTION\s+DEBIT\s+CREDIT\s+BALANCE",
         re.IGNORECASE,
+    )
+
+    # Format 3: the BALANCE heading wraps onto the next line, so the header
+    # line itself ends at CREDIT.
+    FORMAT3_START_RE = re.compile(
+        r"DATE\s+VALUE\s+DATE\s+DESCRIPTION\s+DEBIT\s+CREDIT\s*$",
+        re.IGNORECASE | re.MULTILINE,
     )
 
     # ------------------------------------------------------------------
@@ -106,13 +127,30 @@ class BSPParser(BaseParser):
     F2_COLUMN_SPLIT = 75  # Debit/Credit boundary, calibrated from sample data
 
     # ------------------------------------------------------------------
+    # Format 3 patterns (columns are the same as Format 2)
+    # ------------------------------------------------------------------
+    F3_TXN_RE = re.compile(
+        r"^\s{0,4}(\d{1,2}-[A-Za-z]{3}-\d{4})\s+(\d{1,2}-[A-Za-z]{3}-\d{4})(?:\s+(.*))?$"
+    )
+    F3_AMOUNT_RE = re.compile(r"(?:\d[\d,]*\.\d{2}|\.\d{2})-?")
+    F3_BALANCE_ONLY_RE = re.compile(r"^\s{0,4}((?:\d[\d,]*\.\d{2}|\.\d{2})-?)\s*$")
+    F3_BALANCE_HEADER_RE = re.compile(r"^\s*BALANCE\s*$", re.IGNORECASE)
+    F3_SEPARATOR_RE = re.compile(r"^(?=.*[-=]{3})[-=\s]+$")
+    F3_END_MARKER_RE = re.compile(r"^\s{0,5}Totals\b", re.IGNORECASE)
+    # Debit amounts end at about column 71 and credit amounts at about
+    # column 87. An amount whose right edge is at or before this position
+    # is a Debit; after it, a Credit.
+    F3_COLUMN_SPLIT = 80
+
+    # ------------------------------------------------------------------
     # BaseParser interface
     # ------------------------------------------------------------------
     def can_parse(self, pdf_text: str) -> bool:
-        """Return True if either known BSP table header appears."""
+        """Return True if any known BSP table header appears."""
         return bool(
             self.FORMAT1_START_RE.search(pdf_text)
             or self.FORMAT2_START_RE.search(pdf_text)
+            or self.FORMAT3_START_RE.search(pdf_text)
         )
 
     def parse_pdf(
@@ -148,6 +186,13 @@ class BSPParser(BaseParser):
             rows = self._f1_build_rows(kept_lines)
             return pd.DataFrame(rows, columns=self.F1_COLUMNS)
 
+        if fmt == 3:
+            kept_lines, _ = self._f3_clean_lines(raw_text)
+            if progress_callback:
+                progress_callback("Converting to transaction rows")
+            rows = self._f3_build_rows(kept_lines)
+            return pd.DataFrame(rows, columns=self.F2_COLUMNS)
+
         kept_lines, _ = self._f2_clean_lines(raw_text)
         if progress_callback:
             progress_callback("Converting to transaction rows")
@@ -174,7 +219,7 @@ class BSPParser(BaseParser):
     # ------------------------------------------------------------------
     def _detect_format(self, raw_text: str) -> Optional[int]:
         """
-        Scan the extracted text line by line and return 1 or 2 depending
+        Scan the extracted text line by line and return 1, 2 or 3 depending
         on which format's column-header line is found first. Returns
         None if neither is found.
         """
@@ -183,6 +228,8 @@ class BSPParser(BaseParser):
                 return 1
             if self.FORMAT2_START_RE.search(line):
                 return 2
+            if self.FORMAT3_START_RE.search(line):
+                return 3
         return None
 
     # ------------------------------------------------------------------
@@ -457,5 +504,108 @@ class BSPParser(BaseParser):
                 continue
 
             rows.append(row)
+
+        return rows
+
+    # ==================================================================
+    # FORMAT 3 — clean + convert
+    # ==================================================================
+    def _f3_clean_lines(self, raw_text: str):
+        """
+        Keep the lines between the header and the "Totals" line, dropping
+        page markers, blank lines, "----"/"====" dividers and the wrapped
+        "BALANCE" heading. Page breaks fall mid-table, so they never end it.
+        """
+        kept_lines: List[str] = []
+        inside_table = False
+        table_count = 0
+        skip_balance_header = False
+
+        for raw_line in raw_text.splitlines():
+            line = raw_line.rstrip("\n")
+
+            if not inside_table:
+                if self.FORMAT3_START_RE.search(line):
+                    inside_table = True
+                    skip_balance_header = True
+                    table_count += 1
+                continue
+
+            if self.F3_END_MARKER_RE.match(line):
+                inside_table = False
+                continue
+
+            if self.F2_PAGE_BREAK_RE.match(line):
+                continue
+
+            if not line.strip():
+                continue
+
+            if self.F3_SEPARATOR_RE.match(line):
+                continue
+
+            if skip_balance_header and self.F3_BALANCE_HEADER_RE.match(line):
+                skip_balance_header = False
+                continue
+
+            kept_lines.append(line)
+
+        return kept_lines, table_count
+
+    def _f3_build_rows(self, lines: List[str]) -> List[dict]:
+        """
+        Build rows from Format-3 lines. A line starting with two dates opens
+        a new transaction (and carries one amount); the next line that is
+        only an amount is that transaction's BALANCE; everything else is a
+        description continuation.
+        """
+        rows: List[dict] = []
+        awaiting_balance = False
+
+        for line in lines:
+            m = self.F3_TXN_RE.match(line)
+
+            if m:
+                rest_start = m.start(3) if m.group(3) is not None else len(line)
+                amounts = list(self.F3_AMOUNT_RE.finditer(line, rest_start))
+
+                debit = ""
+                credit = ""
+                if amounts:
+                    amount = amounts[-1]
+                    if amount.end() <= self.F3_COLUMN_SPLIT:
+                        debit = amount.group()
+                    else:
+                        credit = amount.group()
+                    description_text = line[rest_start:amount.start()]
+                else:
+                    description_text = line[rest_start:]
+
+                rows.append({
+                    "DATE": m.group(1),
+                    "VALUE DATE": m.group(2),
+                    "DESCRIPTION": self._collapse_spaces(description_text),
+                    "DEBIT": debit,
+                    "CREDIT": credit,
+                    "BALANCE": "",
+                })
+                awaiting_balance = True
+                continue
+
+            if not rows:
+                continue
+
+            if awaiting_balance:
+                bm = self.F3_BALANCE_ONLY_RE.match(line)
+                if bm:
+                    rows[-1]["BALANCE"] = bm.group(1)
+                    awaiting_balance = False
+                    continue
+
+            extra = self._collapse_spaces(line)
+            if extra:
+                rows[-1]["DESCRIPTION"] = self._collapse_spaces(
+                    f"{rows[-1]['DESCRIPTION']} {extra}"
+                )
 
         return rows
